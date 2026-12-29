@@ -2,8 +2,9 @@ import os
 from datetime import timedelta
 from html import escape
 
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, current_app, request, jsonify
 from sqlalchemy.exc import OperationalError, DatabaseError, IntegrityError
+from database_config import log_db_error
 from extensions import db
 from models.user import User
 from models.patient import Patient
@@ -25,6 +26,15 @@ def _email_unavailable_response():
         'error': 'Email service is not configured on the server. Please contact the hospital administrator.',
         'code': 'email_not_configured',
     }), 503
+
+
+def _log_auth_db_error(context, err):
+    log_db_error(
+        context,
+        err,
+        current_app.config.get('SQLALCHEMY_DATABASE_URI'),
+        (current_app.config.get('SQLALCHEMY_ENGINE_OPTIONS') or {}).get('connect_args'),
+    )
 
 
 def _rate_limited(message, retry_after):
@@ -224,8 +234,9 @@ def _register_patient(data):
     except IntegrityError:
         db.session.rollback()
         return jsonify({'success': False, 'error': 'An account with this email already exists. Please sign in instead.'}), 409
-    except (OperationalError, DatabaseError):
+    except (OperationalError, DatabaseError) as err:
         db.session.rollback()
+        _log_auth_db_error('register_patient', err)
         return jsonify({'success': False, 'error': 'Database is unavailable. Please try again later.'}), 503
 
 
@@ -303,8 +314,9 @@ def send_otp():
     except EmailDeliveryError:
         db.session.rollback()
         return jsonify({'success': False, 'error': 'The verification email could not be sent. Please try again later.'}), 502
-    except (OperationalError, DatabaseError):
+    except (OperationalError, DatabaseError) as err:
         db.session.rollback()
+        _log_auth_db_error('send_otp', err)
         return jsonify({'success': False, 'error': 'Database is unavailable. Please try again later.'}), 503
 
     return jsonify({
@@ -374,8 +386,9 @@ def verify_otp():
         record.registration_expires_at = now + auth.REGISTRATION_TOKEN_TTL
         record.registration_used = False
         db.session.commit()
-    except (OperationalError, DatabaseError):
+    except (OperationalError, DatabaseError) as err:
         db.session.rollback()
+        _log_auth_db_error('verify_otp', err)
         return jsonify({'success': False, 'verified': False, 'error': 'Database is unavailable. Please try again later.'}), 503
 
     return jsonify({
@@ -395,7 +408,8 @@ def public_doctors():
     try:
         doctors = User.query.filter_by(role='doctor', status='Active').order_by(User.name.asc()).all()
         return jsonify({'success': True, 'count': len(doctors), 'doctors': [d.to_public_doctor_dict() for d in doctors]}), 200
-    except (OperationalError, DatabaseError):
+    except (OperationalError, DatabaseError) as err:
+        _log_auth_db_error('public_doctors', err)
         return jsonify({'success': False, 'error': 'Database is unavailable.'}), 503
 
 
@@ -485,6 +499,7 @@ def login():
             'user': user.to_dict()
         }), 200
     except (OperationalError, DatabaseError) as err:
+        _log_auth_db_error('login', err)
         return jsonify({
             'success': False,
             'error': 'MySQL database is unavailable.',
@@ -525,6 +540,7 @@ def change_password():
         }), 200
     except (OperationalError, DatabaseError) as err:
         db.session.rollback()
+        _log_auth_db_error('change_password', err)
         return jsonify({'success': False, 'error': 'Database error', 'details': str(err)}), 503
 
 
@@ -602,8 +618,9 @@ def forgot_password():
     except EmailDeliveryError:
         db.session.rollback()
         return jsonify({'success': False, 'error': 'The reset email could not be sent. Please try again later.'}), 502
-    except (OperationalError, DatabaseError):
+    except (OperationalError, DatabaseError) as err:
         db.session.rollback()
+        _log_auth_db_error('forgot_password', err)
         return jsonify({'success': False, 'error': 'Database is unavailable. Please try again later.'}), 503
 
     return generic
@@ -640,8 +657,9 @@ def reset_password():
         notify(user.id, 'security', 'Password reset',
                'Your password was reset using an email link. If this was not you, contact the hospital administrator.')
         db.session.commit()
-    except (OperationalError, DatabaseError):
+    except (OperationalError, DatabaseError) as err:
         db.session.rollback()
+        _log_auth_db_error('reset_password', err)
         return jsonify({'success': False, 'error': 'Database is unavailable. Please try again later.'}), 503
 
     return jsonify({'success': True, 'message': 'Your password has been reset. You can now sign in.'}), 200

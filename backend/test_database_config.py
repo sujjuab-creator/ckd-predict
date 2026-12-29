@@ -29,7 +29,16 @@ if backend_dir not in sys.path:
 from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.engine import make_url  # noqa: E402
 
-from database_config import normalize_database_url, describe_url  # noqa: E402
+from database_config import (  # noqa: E402
+    DEFAULT_CONNECT_TIMEOUT,
+    describe_connection,
+    describe_url,
+    log_db_error,
+    mysql_engine_options,
+    normalize_database_url,
+    redact_db_secrets,
+    safe_db_error_info,
+)
 import config  # noqa: E402
 from config import build_database_settings, load_config_environment  # noqa: E402
 
@@ -264,6 +273,59 @@ class PyMySQLEngineTests(unittest.TestCase):
         self.assertTrue(conn.ssl)
         self.assertIsInstance(conn.ctx, ssl.SSLContext)
         engine.dispose()
+
+
+class DatabaseDiagnosticsAndTimeoutTests(unittest.TestCase):
+    def test_mysql_engine_options_sets_default_and_env_connect_timeout(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('DB_CONNECT_TIMEOUT', None)
+            opts = mysql_engine_options({})
+            self.assertEqual(opts['connect_args']['connect_timeout'], DEFAULT_CONNECT_TIMEOUT)
+            self.assertTrue(opts['pool_pre_ping'])
+            self.assertEqual(opts['pool_recycle'], 280)
+
+        with mock.patch.dict(os.environ, {'DB_CONNECT_TIMEOUT': '25'}, clear=False):
+            opts = mysql_engine_options({'connect_timeout': 7})
+            self.assertEqual(opts['connect_args']['connect_timeout'], 7)  # explicit value kept
+
+        with mock.patch.dict(os.environ, {'DB_CONNECT_TIMEOUT': 'invalid'}, clear=False):
+            opts = mysql_engine_options({})
+            self.assertEqual(opts['connect_args']['connect_timeout'], DEFAULT_CONNECT_TIMEOUT)
+
+    def test_describe_connection_masks_credentials_and_shows_tls(self):
+        uri, connect_args = normalize_database_url(AIVEN_URL, environ={})
+        desc = describe_connection(uri, connect_args)
+        self.assertEqual(desc, 'mysql://mysql-ckd-test.aivencloud.com:12345/defaultdb (TLS on)')
+        self.assertNotIn('avnadmin', desc)
+        self.assertNotIn(FAKE_PASSWORD, desc)
+        self.assertIn('TLS off', describe_connection('mysql+pymysql://root:pw@localhost:3306/ckd_db', {}))
+        self.assertEqual(describe_connection('sqlite:///:memory:', {}), 'sqlite::memory:')
+
+    def test_redact_db_secrets_and_safe_error_info(self):
+        uri, connect_args = normalize_database_url(AIVEN_URL, environ={})
+        err = Exception(f'Access denied for {AIVEN_URL} password={FAKE_PASSWORD}')
+        cleaned = redact_db_secrets(str(err), uri=uri)
+        self.assertNotIn(FAKE_PASSWORD, cleaned)
+        self.assertNotIn('Fake-p%40ss', cleaned)
+        self.assertNotIn('avnadmin:', cleaned)
+
+        fake_orig = type('FakeMySQLError', (Exception,), {})(1045, f"Access denied using {FAKE_PASSWORD}")
+        wrapped = type('OperationalError', (Exception,), {'orig': fake_orig})('boom')
+        info = safe_db_error_info(wrapped, uri=uri)
+        self.assertEqual(info['error_type'], 'OperationalError')
+        self.assertEqual(info['code'], 1045)
+        self.assertNotIn(FAKE_PASSWORD, info['detail'])
+
+        logged = log_db_error('unit_test', wrapped, uri=uri, connect_args=connect_args, log=mock.MagicMock())
+        self.assertIn('mysql-ckd-test.aivencloud.com:12345/defaultdb (TLS on)', logged)
+        self.assertIn('code=1045', logged)
+        self.assertNotIn(FAKE_PASSWORD, logged)
+
+    def test_auto_init_db_defaults_to_false(self):
+        self.assertFalse(config.Config.AUTO_INIT_DB)
+        self.assertFalse(config._bool_env('CKD_NONEXISTENT_FLAG', False))
+        with mock.patch.dict(os.environ, {'CKD_TEST_FLAG': 'true'}, clear=False):
+            self.assertTrue(config._bool_env('CKD_TEST_FLAG', False))
 
 
 if __name__ == '__main__':

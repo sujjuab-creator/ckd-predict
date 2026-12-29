@@ -62,6 +62,17 @@ def build_database_settings(flask_env, db_url):
     return _sqlite_fallback_uri(), {}
 
 
+def _bool_env(name, default=False):
+    raw = (os.getenv(name) or '').strip().lower()
+    if not raw:
+        return default
+    return raw in ('1', 'true', 'yes', 'on')
+
+
+def _normalize_origin(value):
+    return (value or '').strip().rstrip('/')
+
+
 class Config:
     SECRET_KEY = os.getenv('SECRET_KEY', 'ckd_prediction_secret_key_demo_2026')
     flask_env = os.getenv('FLASK_ENV', 'development').lower()
@@ -70,4 +81,9 @@ class Config:
         flask_env, os.getenv('DATABASE_URL', ''))
 
     SQLALCHEMY_TRACK_MODIFICATIONS = False
-    CORS_ORIGIN = os.getenv('FRONTEND_URL') or os.getenv('CORS_ORIGIN', 'http://localhost:5173')
+    AUTO_INIT_DB = _bool_env('AUTO_INIT_DB', False)
+    CORS_ORIGIN = (
+        _normalize_origin(os.getenv('FRONTEND_URL'))
+        or _normalize_origin(os.getenv('CORS_ORIGIN'))
+        or 'http://localhost:5173'
+    )

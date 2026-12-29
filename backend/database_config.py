@@ -31,10 +31,19 @@ Optional environment variable (no secrets are hard-coded here):
 
 Non-MySQL URLs (SQLite for local development/tests) are returned unchanged.
 """
+import logging
 import os
+import re
 import ssl
+from urllib.parse import quote, unquote
 
 from sqlalchemy.engine import make_url
+
+logger = logging.getLogger('ckd.database')
+
+DEFAULT_CONNECT_TIMEOUT = 10
+_MAX_LOGGED_ERROR_CHARS = 300
+_URI_CREDENTIAL_RE = re.compile(r'([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s@]+@')
 
 SSL_MODES = {'DISABLED', 'PREFERRED', 'REQUIRED', 'VERIFY_CA', 'VERIFY_IDENTITY'}
 _MODE_ALIASES = {
@@ -143,15 +152,31 @@ def normalize_database_url(raw_url, environ=None):
     return url.render_as_string(hide_password=False), connect_args
 
 
-def mysql_engine_options(connect_args):
+def _connect_timeout(environ=None):
+    """Return a safe MySQL connect timeout in seconds (1..120, default 10)."""
+    environ = os.environ if environ is None else environ
+    raw = (environ.get('DB_CONNECT_TIMEOUT') or '').strip()
+    if not raw:
+        return DEFAULT_CONNECT_TIMEOUT
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_CONNECT_TIMEOUT
+    return max(1, min(120, value))
+
+
+def mysql_engine_options(connect_args, connect_timeout=None):
     """SQLAlchemy engine options for a (possibly remote) MySQL server."""
-    options = {
+    merged_connect_args = dict(connect_args or {})
+    merged_connect_args.setdefault(
+        'connect_timeout',
+        _connect_timeout() if connect_timeout is None else int(connect_timeout),
+    )
+    return {
         'pool_pre_ping': True,   # drop connections closed by the server while idle
         'pool_recycle': 280,     # recycle before typical server-side idle timeouts
+        'connect_args': merged_connect_args,
     }
-    if connect_args:
-        options['connect_args'] = dict(connect_args)
-    return options
 
 
 def describe_url(url_string):
@@ -160,3 +185,81 @@ def describe_url(url_string):
         return make_url(url_string).render_as_string(hide_password=True)
     except Exception:
         return '<unparseable DATABASE_URL>'
+
+
+def describe_connection(url_string, connect_args=None):
+    """Safe masked destination for logs (host:port/database and TLS state; never credentials)."""
+    if not url_string:
+        return '<unset>'
+    try:
+        url = make_url(url_string)
+        backend = url.get_backend_name()
+        if backend == 'sqlite':
+            return f'sqlite:{url.database or ":memory:"}'
+        host = url.host or '<unknown-host>'
+        port = url.port or (3306 if backend == 'mysql' else '')
+        db_name = url.database or '<no-db>'
+        tls = 'TLS on' if (connect_args or {}).get('ssl') is not None else 'TLS off'
+        port_part = f':{port}' if port else ''
+        return f'{backend}://{host}{port_part}/{db_name} ({tls})'
+    except Exception:
+        return '<unparseable DATABASE_URL>'
+
+
+def redact_db_secrets(text, uri=None):
+    """Strip credentials, passwords and full URIs from database error messages."""
+    cleaned = str(text or '')
+    cleaned = _URI_CREDENTIAL_RE.sub(r'\1[REDACTED]@', cleaned)
+    candidates = []
+    for raw_url in (uri, os.environ.get('DATABASE_URL')):
+        if not raw_url:
+            continue
+        try:
+            parsed = make_url(raw_url)
+            if parsed.password:
+                candidates.extend([
+                    parsed.password,
+                    quote(parsed.password, safe=''),
+                    unquote(parsed.password),
+                ])
+        except Exception:
+            pass
+    for secret in sorted({s for s in candidates if s}, key=len, reverse=True):
+        cleaned = cleaned.replace(secret, '[REDACTED]')
+    cleaned = ' '.join(cleaned.split())
+    return cleaned[:_MAX_LOGGED_ERROR_CHARS]
+
+
+def safe_db_error_info(err, uri=None):
+    """Extract non-secret diagnostic details from a SQLAlchemy/PyMySQL error."""
+    error_type = err.__class__.__name__
+    orig = getattr(err, 'orig', None)
+    code = None
+    message = ''
+    if orig is not None and getattr(orig, 'args', None):
+        first = orig.args[0]
+        if isinstance(first, int):
+            code = first
+            message = ' '.join(str(a) for a in orig.args[1:])
+        else:
+            message = ' '.join(str(a) for a in orig.args)
+    else:
+        message = str(err)
+    return {
+        'error_type': error_type,
+        'code': code,
+        'detail': redact_db_secrets(message, uri=uri),
+    }
+
+
+def log_db_error(context, err, uri=None, connect_args=None, log=None):
+    """Log safe database connection diagnostics without exposing passwords or secrets."""
+    target = describe_connection(uri, connect_args)
+    info = safe_db_error_info(err, uri=uri)
+    code_str = info['code'] if info['code'] is not None else 'n/a'
+    msg = (
+        f"Database error [{context}] target={target} "
+        f"type={info['error_type']} code={code_str} detail={info['detail'] or 'n/a'}"
+    )
+    (log or logger).warning(msg)
+    return msg

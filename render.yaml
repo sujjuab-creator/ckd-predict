@@ -7,6 +7,7 @@ services:
     rootDir: backend
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn --bind 0.0.0.0:$PORT app:app
+    healthCheckPath: /api/health
     envVars:
       - key: FLASK_ENV
         value: production
@@ -14,15 +15,34 @@ services:
         generateValue: true
       - key: DATABASE_URL
         sync: false
+      # Optional: paste Aiven public ca.pem text to enforce full TLS certificate verification
+      - key: DATABASE_SSL_CA
+        sync: false
+      - key: AUTO_INIT_DB
+        value: "false"
+      - key: DB_CONNECT_TIMEOUT
+        value: "10"
       - key: FRONTEND_URL
         sync: false
       - key: CORS_ORIGIN
         sync: false
+      # Email (OTP verification + password reset) via Brevo HTTPS API
+      - key: MAIL_PROVIDER
+        value: brevo
+      - key: BREVO_API_KEY
+        sync: false
+      - key: MAIL_FROM
+        sync: false
+      - key: MAIL_FROM_NAME
+        value: CKD Predict
 
   - type: static
     name: ckd-predict-frontend
     buildCommand: npm run build
     staticPublishPath: ./dist
+    envVars:
+      - key: VITE_API_BASE_URL
+        sync: false
     routes:
       - type: rewrite
         source: /*

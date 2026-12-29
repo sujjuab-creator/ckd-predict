@@ -5,6 +5,7 @@ from flask_cors import CORS
 from sqlalchemy.exc import OperationalError, DatabaseError
 
 from config import Config
+from database_config import describe_connection, log_db_error
 from extensions import db
 from models.user import User
 import models  # noqa: F401  (registers all tables, incl. email_otps & password_reset_tokens)
@@ -212,8 +213,13 @@ def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
 
-    # Enable CORS for frontend origin
-    cors_origin = os.getenv('FRONTEND_URL') or app.config.get('CORS_ORIGIN', 'http://localhost:5173')
+    # Enable CORS for frontend origin (normalize trailing slashes without changing allowed origins)
+    def _normalize_origin(value):
+        return (value or '').strip().rstrip('/')
+
+    frontend_origin = _normalize_origin(os.getenv('FRONTEND_URL'))
+    config_cors_origin = _normalize_origin(app.config.get('CORS_ORIGIN', 'http://localhost:5173'))
+    cors_origin = frontend_origin or config_cors_origin or 'http://localhost:5173'
     allowed_origins = [cors_origin, "http://localhost:5173", "http://127.0.0.1:5173"]
     CORS(app, resources={r"/api/*": {"origins": list(set(allowed_origins))}}, supports_credentials=True)
 
@@ -238,8 +244,14 @@ def create_app():
         db_status = "connected"
         try:
             db.session.execute(db.select(1))
-        except Exception:
+        except Exception as err:
             db_status = "disconnected"
+            log_db_error(
+                'health_check',
+                err,
+                app.config.get('SQLALCHEMY_DATABASE_URI'),
+                (app.config.get('SQLALCHEMY_ENGINE_OPTIONS') or {}).get('connect_args'),
+            )
 
         return jsonify({
             "success": True,
@@ -257,22 +269,33 @@ def create_app():
     def handle_500(e):
         return jsonify({"success": False, "error": "Internal server error"}), 500
 
-    # Database Initialization & Connection Check
+    # Database Connection Check (automatic schema creation/migrations disabled by default)
     with app.app_context():
-        try:
-            db.create_all()
-            auto_migrate_user_schema(app)
-            print("[INFO] Database tables verified / created successfully.")
-            init_system_admin(app)
-        except (OperationalError, DatabaseError) as err:
-            print("\n" + "="*70)
-            print("[MYSQL ERROR] Failed to connect to MySQL database:")
-            print(f"Details: {err}")
-            print("\n[CONFIGURATION NEEDED]:")
-            print("1. Ensure MySQL Server is installed and running on your system (port 3306).")
-            print("2. Create database 'ckd_db': CREATE DATABASE ckd_db;")
-            print("3. Check backend/.env DATABASE_URL=mysql+pymysql://username:password@localhost:3306/ckd_db")
-            print("="*70 + "\n")
+        db_uri = app.config.get('SQLALCHEMY_DATABASE_URI')
+        db_connect_args = (app.config.get('SQLALCHEMY_ENGINE_OPTIONS') or {}).get('connect_args')
+        target = describe_connection(db_uri, db_connect_args)
+        auto_init = bool(app.config.get('AUTO_INIT_DB', False))
+
+        if app.config.get('flask_env') != 'testing':
+            try:
+                db.session.execute(db.select(1))
+                print(f"[INFO] Database connection OK: {target}")
+            except (OperationalError, DatabaseError) as err:
+                safe_msg = log_db_error('startup_check', err, db_uri, db_connect_args)
+                print(f"[ERROR] {safe_msg}")
+                print("[INFO] Check DATABASE_URL, Aiven service status, network access, and SSL/CA settings.")
+
+        if auto_init:
+            try:
+                db.create_all()
+                auto_migrate_user_schema(app)
+                print("[INFO] Database tables verified / created successfully.")
+                init_system_admin(app)
+            except (OperationalError, DatabaseError) as err:
+                safe_msg = log_db_error('startup_init', err, db_uri, db_connect_args)
+                print(f"[ERROR] {safe_msg}")
+        elif app.config.get('flask_env') != 'testing':
+            print("[INFO] Automatic schema migrations disabled (AUTO_INIT_DB=false).")
 
     return app
 
