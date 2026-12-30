@@ -10,9 +10,13 @@ Doctor Patient Analysis & Batch Analysis API (Doctor/Admin only; patients receiv
 Doctors only ever see / act on patients assigned to them (utils.access); admins keep system-wide access.
 SHAP (POST /api/predictions/<id>/explanation) and PDF reports (POST /api/reports/<id>) reuse the existing endpoints.
 """
+import logging
+import traceback
+
 from flask import Blueprint, jsonify, request
 from sqlalchemy.exc import OperationalError, DatabaseError
 
+from database_config import redact_db_secrets
 from extensions import db
 from models.patient import Patient
 from models.prediction import Prediction
@@ -25,8 +29,47 @@ from utils.access import current_user, accessible_patient_ids_query, forbidden, 
 from utils.security import token_required, roles_required
 
 doctor_analysis_bp = Blueprint('doctor_analysis', __name__, url_prefix='/api/doctor/analysis')
+logger = logging.getLogger('ckd.prediction')
 
 ALLOWED_SINGLE_SOURCES = ('single_report', 'manual')
+
+
+def _infer_prediction_stage(default_stage, exc):
+    """Infer the pipeline stage from traceback function names (never inspects local variables)."""
+    if default_stage == 'db_commit':
+        return 'db_commit'
+    frames = traceback.extract_tb(exc.__traceback__) if exc.__traceback__ else []
+    names = [f.name for f in frames]
+    for marker, label in (
+        ('predict_proba', 'model_predict_proba'),
+        ('predict', 'model_predict'),
+        ('transform', 'preprocess_transform'),
+        ('format_feature_dict', 'format_input'),
+        ('load_artifacts', 'load_artifacts'),
+        ('ordered_model_input', 'order_features'),
+        ('create_prediction', 'create_prediction'),
+    ):
+        if marker in names:
+            return label
+    return default_stage
+
+
+def _log_prediction_exception(endpoint, default_stage, exc):
+    """
+    Log safe traceback frames, inferred stage, exception type and redacted message.
+    Never logs patient identifiers, feature values, credentials, or request payloads.
+    """
+    stage = _infer_prediction_stage(default_stage, exc)
+    frames_text = ''.join(traceback.format_tb(exc.__traceback__)) if exc.__traceback__ else ''
+    safe_msg = redact_db_secrets(str(exc))
+    header = (
+        f"[ERROR] Prediction exception [{endpoint}] stage={stage} "
+        f"type={exc.__class__.__name__} message={safe_msg or 'n/a'}"
+    )
+    full_log = f"{header}\n{frames_text.rstrip()}" if frames_text else header
+    logger.error(full_log)
+    print(full_log, flush=True)
+    return stage
 
 
 def _db_error():
@@ -110,15 +153,18 @@ def predict_single():
                 'invalid': validation['invalid'],
             }), 422
 
+        stage = 'create_prediction'
         try:
             record, _result = svc.create_prediction(
                 patient, validation['values'], current_user(), source,
                 report_reference=data.get('report_reference'))
+            stage = 'db_commit'
             db.session.commit()
         except (OperationalError, DatabaseError):
             return _db_error()
-        except Exception as exc:  # model failure
+        except Exception as exc:  # model or serialization failure
             db.session.rollback()
+            _log_prediction_exception('predict_single', stage, exc)
             return jsonify({'success': False, 'status': 'failed', 'error': f'Prediction failed ({exc.__class__.__name__}).'}), 500
 
         view = svc.prediction_view(record)
@@ -202,10 +248,12 @@ def batch_predict():
                 continue
             result, validation, patient = svc.validate_row(row, user, seen)
             if result['status'] == svc.STATUS_VALID:
+                stage = 'create_prediction'
                 try:
                     record, _ = svc.create_prediction(
                         patient, validation['values'], user, 'batch',
                         report_reference=f"{file_name} (row {result['row_number']})", batch_id=batch_id)
+                    stage = 'db_commit'
                     db.session.commit()
                     view = svc.prediction_view(record, reports={})
                     result.update(status='predicted', status_label=view['prediction_result'],
@@ -215,6 +263,7 @@ def batch_predict():
                     result.update(status='failed', status_label='Failed', reason='Database error while saving')
                 except Exception as exc:
                     db.session.rollback()
+                    _log_prediction_exception('batch_predict', stage, exc)
                     result.update(status='failed', status_label='Failed',
                                   reason=f'Model error ({exc.__class__.__name__})')
             results.append(result)

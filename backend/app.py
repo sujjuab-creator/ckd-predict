@@ -1,4 +1,6 @@
+import importlib.metadata
 import os
+import re
 import sys
 from flask import Flask, jsonify
 from flask_cors import CORS
@@ -209,6 +211,69 @@ def init_system_admin(app):
             db.session.rollback()
             print(f"[WARNING] System Admin initialization skipped (database error: {err.__class__.__name__}).")
 
+def _package_version(dist_name):
+    """Return installed package version via importlib.metadata without exposing secrets."""
+    try:
+        return importlib.metadata.version(dist_name)
+    except importlib.metadata.PackageNotFoundError:
+        return 'not installed'
+    except Exception:
+        return 'unknown'
+
+
+def _saved_sklearn_version(artifact_path):
+    """Safely inspect embedded _sklearn_version bytes in a joblib artifact without unpickling."""
+    try:
+        if not os.path.isfile(artifact_path):
+            return 'missing'
+        with open(artifact_path, 'rb') as fh:
+            data = fh.read()
+        match = re.search(rb'_sklearn_version.{0,12}?(\d+\.\d+(?:\.\d+)?[A-Za-z0-9._\-]*)', data, flags=re.DOTALL)
+        if match:
+            return match.group(1).decode('ascii', errors='replace')
+        return 'unknown'
+    except Exception as err:
+        return f'unavailable ({err.__class__.__name__})'
+
+
+def log_runtime_environment():
+    """Log non-secret Python, ML package, and saved artifact sklearn versions for deployment diagnostics."""
+    artifacts_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ml', 'artifacts')
+    py_ver = sys.version.split()[0]
+    info = {
+        'python': py_ver,
+        'scikit_learn': _package_version('scikit-learn'),
+        'numpy': _package_version('numpy'),
+        'pandas': _package_version('pandas'),
+        'joblib': _package_version('joblib'),
+        'scipy': _package_version('scipy'),
+        'model_saved_sklearn': _saved_sklearn_version(os.path.join(artifacts_dir, 'model.joblib')),
+        'preprocessor_saved_sklearn': _saved_sklearn_version(os.path.join(artifacts_dir, 'preprocessor.joblib')),
+    }
+    print(
+        "[INFO] Runtime ML environment: "
+        f"python={info['python']} "
+        f"scikit-learn={info['scikit_learn']} "
+        f"numpy={info['numpy']} "
+        f"pandas={info['pandas']} "
+        f"joblib={info['joblib']} "
+        f"scipy={info['scipy']} | "
+        f"artifact_sklearn(model={info['model_saved_sklearn']}, preprocessor={info['preprocessor_saved_sklearn']})",
+        flush=True,
+    )
+    if (
+        info['model_saved_sklearn'] not in ('missing', 'unknown')
+        and not info['model_saved_sklearn'].startswith('unavailable')
+        and info['scikit_learn'] != info['model_saved_sklearn']
+    ):
+        print(
+            "[WARNING] scikit-learn version mismatch detected: "
+            f"installed={info['scikit_learn']} saved_model={info['model_saved_sklearn']}",
+            flush=True,
+        )
+    return info
+
+
 def create_app():
     app = Flask(__name__)
     app.config.from_object(Config)
@@ -277,13 +342,14 @@ def create_app():
         auto_init = bool(app.config.get('AUTO_INIT_DB', False))
 
         if app.config.get('flask_env') != 'testing':
+            log_runtime_environment()
             try:
                 db.session.execute(db.select(1))
-                print(f"[INFO] Database connection OK: {target}")
+                print(f"[INFO] Database connection OK: {target}", flush=True)
             except (OperationalError, DatabaseError) as err:
                 safe_msg = log_db_error('startup_check', err, db_uri, db_connect_args)
-                print(f"[ERROR] {safe_msg}")
-                print("[INFO] Check DATABASE_URL, Aiven service status, network access, and SSL/CA settings.")
+                print(f"[ERROR] {safe_msg}", flush=True)
+                print("[INFO] Check DATABASE_URL, Aiven service status, network access, and SSL/CA settings.", flush=True)
 
         if auto_init:
             try:
